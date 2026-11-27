@@ -1,33 +1,72 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: QinCai-rui <git@qincai.xyz>
 Date: Mon, 26 Oct 2026 07:15:36 -0000
-Subject: [PATCH] PCI: sunxi: test host-stage link preservation
+Subject: [PATCH] PCI: sunxi: recover endpoint training and allow firmware handoff
 
-Keep endpoint PERST unchanged until controller registers are accessible
-after PHY initialization. Preserve a live host link while rebuilding
-Linux address windows, and otherwise use one normal training attempt.
-Quiesce inherited IRQ delivery before installing Linux handlers.
+Hold PERST# low during adapter power and PHY initialization by default.
+With pcie_sunxi_host.preserve_boot_link=1, leave reset alone until the
+host can check for an active link. Resume always takes the reset path.
 
-Bound Cadence PHY readiness waiting and unwind acquired resources on
-failure. Keep the tuning table and board supply settings unchanged.
+Use PCIe Data Link Layer Link Active when the root port advertises it,
+and use the vendor link flags on ports without that capability. If
+training times out or a speed change drops the link, retry once at
+Gen1 before scanning the bus. Quiesce inherited interrupts before
+installing Linux handlers.
 
-This opt-in diagnostic does not capture pristine U-Boot controller
-state: the existing PHY table still runs before the link snapshot.
+Bound the Cadence PHY readiness wait and unwind acquired resources on
+failure. The PHY tuning table still runs before the handoff check.
 
 ---
 diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-plat.c
 --- a/bsp/drivers/pcie/pcie-sunxi-plat.c
 +++ b/bsp/drivers/pcie/pcie-sunxi-plat.c
-@@ -38,7 +38,7 @@
+@@ -38,7 +38,11 @@
  #include "pcie-sunxi-dma.h"
  #include "pcie-sunxi.h"
  
 -#define SUNXI_PCIE_MODULE_VERSION	"1.2.5-pcie-reset1"
-+#define SUNXI_PCIE_MODULE_VERSION	"1.2.5-pcie-handoff1"
++#define SUNXI_PCIE_MODULE_VERSION	"1.2.5-pcie-handoff2"
++
++static bool preserve_boot_link;
++module_param(preserve_boot_link, bool, 0444);
++MODULE_PARM_DESC(preserve_boot_link, "Try to preserve an active firmware PCIe link");
  
  void sunxi_pcie_writel(u32 val, struct sunxi_pcie *pcie, u32 offset)
  {
-@@ -397,6 +397,20 @@
+@@ -215,13 +219,14 @@ u32 sunxi_pcie_read_dbi(struct sunxi_pcie *pci, u32 reg, size_t size)
+ }
+ EXPORT_SYMBOL_GPL(sunxi_pcie_read_dbi);
+ 
+-static void sunxi_pcie_plat_set_link_cap(struct sunxi_pcie *pci, u32 link_gen)
++void sunxi_pcie_plat_set_link_cap(struct sunxi_pcie *pci, u32 link_gen)
+ {
+ 	u32 cap, ctrl2, link_speed;
++	u8 offset = pci->pcie_cap;
+ 
+-	u8 offset = sunxi_pcie_plat_find_capability(pci, PCI_CAP_ID_EXP);
++	if (!offset)
++		return;
+ 
+-	pci->pcie_cap = offset;
+ 	sunxi_pcie_dbi_ro_wr_en(pci);
+ 	cap = sunxi_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
+ 	ctrl2 = sunxi_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCTL2);
+@@ -253,11 +258,14 @@ static void sunxi_pcie_plat_set_link_cap(struct sunxi_pcie *pci, u32 link_gen)
+ 	sunxi_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCAP, cap | link_speed);
+ 	sunxi_pcie_dbi_ro_wr_dis(pci);
+ }
++EXPORT_SYMBOL_GPL(sunxi_pcie_plat_set_link_cap);
+ 
+ void sunxi_pcie_plat_set_rate(struct sunxi_pcie *pci)
+ {
+ 	u32 val;
+ 
++	if (!pci->pcie_cap)
++		pci->pcie_cap = sunxi_pcie_plat_find_capability(pci, PCI_CAP_ID_EXP);
+ 	sunxi_pcie_plat_set_link_cap(pci, pci->link_gen);
+ 	/* set the number of lanes */
+ 	val = sunxi_pcie_readl_dbi(pci, PCIE_PORT_LINK_CONTROL);
+@@ -397,6 +405,20 @@ void sunxi_pcie_plat_ltssm_disable(struct sunxi_pcie *pcie)
  }
  EXPORT_SYMBOL_GPL(sunxi_pcie_plat_ltssm_disable);
  
@@ -48,21 +87,21 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
  static void sunxi_pcie_plat_irqpending(struct sunxi_pcie_port *pp)
  {
  	struct sunxi_pcie *pcie = to_sunxi_pcie_from_pp(pp);
-@@ -414,6 +428,13 @@
- 	val = sunxi_pcie_readl(pci, PCIE_INT_ENABLE_CLR);
- 	val |= PCIE_LINK_INT_EN;
+@@ -416,6 +438,13 @@ static void sunxi_pcie_plat_set_irqmask(struct sunxi_pcie *pci)
  	sunxi_pcie_writel(val, pci, PCIE_INT_ENABLE_CLR);
-+}
-+
+ }
+ 
 +static void sunxi_pcie_plat_assert_reset(struct sunxi_pcie *pci)
 +{
 +	if (pci->drvdata->mode == SUNXI_PCIE_RC_TYPE && pci->rst_gpio &&
 +	    gpiod_direction_output_raw(pci->rst_gpio, 0))
 +		dev_warn(pci->dev, "failed to assert PERST# during power-off\n");
- }
- 
++}
++
  static int sunxi_pcie_plat_power_on(struct sunxi_pcie *pci)
-@@ -447,16 +468,20 @@
+ {
+ 	struct device *dev = pci->dev;
+@@ -447,16 +476,20 @@ static int sunxi_pcie_plat_power_on(struct sunxi_pcie *pci)
  			goto err_1v8;
  	}
  
@@ -84,7 +123,7 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
  	if (pci->pcie3v3)
  		regulator_disable(pci->pcie3v3);
  	dev_err_probe(dev, ret, "failed to power PCIe adapter\n");
-@@ -465,9 +490,7 @@
+@@ -465,9 +498,7 @@ err_3v3:
  
  static void sunxi_pcie_plat_power_off(struct sunxi_pcie *pci)
  {
@@ -95,17 +134,17 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
  	if (pci->power_gpio && gpiod_set_value_cansleep(pci->power_gpio, 0))
  		dev_warn(pci->dev, "failed to disable PCIe adapter power\n");
  	if (pci->pcie1v8)
-@@ -653,6 +676,9 @@
- static irqreturn_t sunxi_pcie_plat_sii_handler(int irq, void *arg)
+@@ -654,6 +685,9 @@ static irqreturn_t sunxi_pcie_plat_sii_handler(int irq, void *arg)
  {
  	struct sunxi_pcie_port *pp = (struct sunxi_pcie_port *)arg;
-+
+ 
 +	if (!READ_ONCE(pp->intx_domain))
 +		return IRQ_NONE;
- 
++
  	sunxi_pcie_plat_sii_int0_handler(pp);
  
-@@ -969,6 +995,33 @@
+ 	sunxi_pcie_plat_irqpending(pp);
+@@ -969,6 +1003,33 @@ static int sunxi_pcie_plat_dma_init(struct sunxi_pcie *pci)
  	return 0;
  }
  
@@ -139,7 +178,7 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
  static void sunxi_pcie_plat_dma_deinit(struct sunxi_pcie *pci)
  {
  	sunxi_pcie_dma_obj_remove(pci->dev);
-@@ -998,6 +1051,7 @@
+@@ -998,6 +1059,7 @@ static int sunxi_pcie_plat_parse_dts_res(struct platform_device *pdev, struct su
  
  	pp->dbi_base = pci->dbi_base;
  	pci->app_base = pci->dbi_base + PCIE_USER_DEFINED_REGISTER;
@@ -147,35 +186,38 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
  
  	pci->link_gen = of_pci_get_max_link_speed(pdev->dev.of_node);
  	if (pci->link_gen < 0) {
-@@ -1071,12 +1125,16 @@
+@@ -1067,13 +1129,22 @@ static int sunxi_pcie_plat_parse_dts_res(struct platform_device *pdev, struct su
+ 	return 0;
+ }
+ 
+-static int sunxi_pcie_plat_hw_init(struct sunxi_pcie *pci)
++static int sunxi_pcie_plat_hw_init(struct sunxi_pcie *pci, bool try_handoff)
  {
++	bool is_rc = pci->drvdata->mode == SUNXI_PCIE_RC_TYPE;
  	int ret;
  
 -	/* Resolve every resource before changing the bootloader's reset state. */
 -	if (pci->rst_gpio) {
 -		if (pci->drvdata->mode == SUNXI_PCIE_RC_TYPE)
--			ret = gpiod_direction_output_raw(pci->rst_gpio, 0);
--		else
--			ret = gpiod_direction_output(pci->rst_gpio, 1);
-+	pci->preserve_link = false;
++	pci->preserve_link = is_rc && try_handoff;
 +
-+	/* Do not assert endpoint reset before checking for an existing link. */
-+	if (pci->drvdata->mode == SUNXI_PCIE_RC_TYPE) {
++	if (is_rc) {
 +		dev_info(pci->dev, "PCIe entry GPIOs: power=%d PERST#=%d WAKE#=%d\n",
 +			 pci->power_gpio ? gpiod_get_value_cansleep(pci->power_gpio) : -1,
 +			 pci->rst_gpio ? gpiod_get_raw_value_cansleep(pci->rst_gpio) : -1,
 +			 pci->wake_gpio ? gpiod_get_raw_value_cansleep(pci->wake_gpio) : -1);
-+	} else if (pci->rst_gpio) {
-+		ret = gpiod_direction_output(pci->rst_gpio, 1);
- 		if (ret)
- 			return dev_err_probe(pci->dev, ret, "failed to configure reset GPIO\n");
- 	}
-@@ -1092,6 +1150,18 @@
- 	ret = sunxi_pcie_plat_combo_phy_init(pci);
++	}
++	if (pci->rst_gpio && !pci->preserve_link) {
++		/* Hold the endpoint in reset while its supply and REFCLK come up. */
++		if (is_rc)
+ 			ret = gpiod_direction_output_raw(pci->rst_gpio, 0);
+ 		else
+ 			ret = gpiod_direction_output(pci->rst_gpio, 1);
+@@ -1093,6 +1164,18 @@ static int sunxi_pcie_plat_hw_init(struct sunxi_pcie *pci)
  	if (ret)
  		goto err1;
-+
-+	if (pci->drvdata->mode == SUNXI_PCIE_RC_TYPE) {
+ 
++	if (is_rc) {
 +		/* DBI access needs the clocks and PHY-side PCIe gate above. */
 +		pci->pcie_cap = sunxi_pcie_plat_find_capability(pci, PCI_CAP_ID_EXP);
 +		sunxi_pcie_log_link(pci, "post-PHY, before host reset");
@@ -186,10 +228,16 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
 +			 pci->pcie3v3 ? regulator_get_voltage(pci->pcie3v3) : -1,
 +			 pci->pcie1v8 ? regulator_get_voltage(pci->pcie1v8) : -1);
 +	}
- 
++
  	return 0;
  
-@@ -1138,6 +1208,7 @@
+ err1:
+@@ -1134,10 +1217,11 @@ static int sunxi_pcie_plat_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = sunxi_pcie_plat_hw_init(pci);
++	ret = sunxi_pcie_plat_hw_init(pci, preserve_boot_link);
  	if (ret)
  		return ret;
  
@@ -197,10 +245,33 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-plat.c b/bsp/drivers/pcie/pcie-sunxi-pl
  	sunxi_pcie_plat_set_irqmask(pci);
  	platform_set_drvdata(pdev, pci);
  
+@@ -1244,7 +1328,7 @@ static int sunxi_pcie_plat_resume(struct device *dev)
+ 	struct sunxi_pcie_port *pp = &pci->pp;
+ 	int ret;
+ 
+-	ret = sunxi_pcie_plat_hw_init(pci);
++	ret = sunxi_pcie_plat_hw_init(pci, false);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1262,12 +1346,7 @@ static int sunxi_pcie_plat_resume(struct device *dev)
+ 			sunxi_pcie_host_wr_own_conf(pp, PCIE_MSI_ADDR_HI, 4, upper_32_bits(pa));
+ 		}
+ 
+-		ret = sunxi_pcie_host_establish_link(pci);
+-		if (!ret) {
+-			ret = sunxi_pcie_host_speed_change(pci, pci->link_gen);
+-			if (ret)
+-				dev_warn(dev, "PCIe speed negotiation failed on resume: %d\n", ret);
+-		}
++		sunxi_pcie_host_start_link(pci);
+ 		break;
+ 	case SUNXI_PCIE_EP_TYPE:
+ 		/* TODO */
 diff --git a/bsp/drivers/pcie/pcie-sunxi-rc.c b/bsp/drivers/pcie/pcie-sunxi-rc.c
 --- a/bsp/drivers/pcie/pcie-sunxi-rc.c
 +++ b/bsp/drivers/pcie/pcie-sunxi-rc.c
-@@ -529,7 +529,9 @@
+@@ -529,7 +529,9 @@ void sunxi_pcie_host_setup_rc(struct sunxi_pcie_port *pp)
  	phys_addr_t mem_base;
  	struct sunxi_pcie *pci = to_sunxi_pcie_from_pp(pp);
  
@@ -211,7 +282,7 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-rc.c b/bsp/drivers/pcie/pcie-sunxi-rc.c
  
  	/* setup RC BARs */
  	sunxi_pcie_writel_dbi(pci, PCI_BASE_ADDRESS_0, 0x4);
-@@ -597,9 +599,11 @@
+@@ -597,9 +599,11 @@ void sunxi_pcie_host_setup_rc(struct sunxi_pcie_port *pp)
  	sunxi_pcie_dbi_ro_wr_dis(pci);
  
  	/* Request a speed change only after the initial data link is established. */
@@ -226,7 +297,26 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-rc.c b/bsp/drivers/pcie/pcie-sunxi-rc.c
  }
  EXPORT_SYMBOL_GPL(sunxi_pcie_host_setup_rc);
  
-@@ -704,7 +708,7 @@
+@@ -651,6 +655,9 @@ static int sunxi_pcie_host_read_speed(struct sunxi_pcie *pci)
+ 	u16 status;
+ 	int gen;
+ 
++	if (!pci->pcie_cap)
++		return -EIO;
++
+ 	status = sunxi_pcie_readw_dbi(pci, pci->pcie_cap + PCI_EXP_LNKSTA);
+ 	gen = status & PCI_EXP_LNKSTA_CLS;
+ 	if (gen < 1 || gen > 3) {
+@@ -665,7 +672,7 @@ static int sunxi_pcie_host_read_speed(struct sunxi_pcie *pci)
+ 	return gen;
+ }
+ 
+-int sunxi_pcie_host_speed_change(struct sunxi_pcie *pci, int gen)
++static int sunxi_pcie_host_speed_change(struct sunxi_pcie *pci, int gen)
+ {
+ 	int val;
+ 	int ret;
+@@ -704,7 +711,7 @@ int sunxi_pcie_host_speed_change(struct sunxi_pcie *pci, int gen)
  		sunxi_pcie_host_read_speed(pci);
  	else {
  		dev_warn(pci->dev, "PCIe link lost during speed change: LTSSM=%#x link=%#x\n",
@@ -235,11 +325,14 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-rc.c b/bsp/drivers/pcie/pcie-sunxi-rc.c
  			 sunxi_pcie_readl(pci, PCIE_LINK_STAT));
  		if (!ret)
  			ret = -ENOLINK;
-@@ -717,6 +721,20 @@
+@@ -715,34 +722,44 @@ int sunxi_pcie_host_speed_change(struct sunxi_pcie *pci, int gen)
+ static void __sunxi_pcie_host_init(struct sunxi_pcie_port *pp)
+ {
  	struct sunxi_pcie *pci = to_sunxi_pcie_from_pp(pp);
- 	int ret;
- 
-+	pci->preserve_link = pci->pcie_cap && sunxi_pcie_host_is_link_up(pp);
+-	int ret;
++
++	pci->preserve_link = pci->preserve_link && pci->pcie_cap &&
++			     sunxi_pcie_host_is_link_up(pp);
 +	if (pci->preserve_link) {
 +		/* Rebuild Linux address windows without stopping a working link. */
 +		sunxi_pcie_host_setup_rc(pp);
@@ -249,32 +342,141 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-rc.c b/bsp/drivers/pcie/pcie-sunxi-rc.c
 +			sunxi_pcie_host_read_speed(pci);
 +			return;
 +		}
-+		dev_warn(pci->dev, "PCIe existing link lost during host setup; training once\n");
++		dev_warn(pci->dev, "PCIe existing link lost during host setup; retraining\n");
 +		pci->preserve_link = false;
 +	}
-+
+ 
  	sunxi_pcie_plat_ltssm_disable(pci);
  	sunxi_pcie_host_setup_rc(pp);
  
-@@ -737,7 +755,7 @@
+-	ret = sunxi_pcie_host_establish_link(pci);
+-	if (ret)
+-		return;
+-
+-	ret = sunxi_pcie_host_speed_change(pci, pci->link_gen);
+-	if (ret)
+-		dev_warn(pci->dev, "PCIe speed negotiation failed: %d\n", ret);
++	sunxi_pcie_host_start_link(pci);
+ }
  
- 	val = sunxi_pcie_readl(pcie, PCIE_LINK_STAT);
+ static bool sunxi_pcie_host_link_up_status(struct sunxi_pcie_port *pp)
+ {
++	struct sunxi_pcie *pci = to_sunxi_pcie_from_pp(pp);
++	u32 cap;
+ 	u32 val;
+-	int ret;
+-	struct sunxi_pcie *pcie = to_sunxi_pcie_from_pp(pp);
  
+-	val = sunxi_pcie_readl(pcie, PCIE_LINK_STAT);
+-
 -	if ((val & RDLH_LINK_UP) && (val & SMLH_LINK_UP))
-+	if (val != U32_MAX && (val & RDLH_LINK_UP) && (val & SMLH_LINK_UP))
- 		ret = true;
- 	else
- 		ret = false;
-@@ -791,7 +809,7 @@
+-		ret = true;
+-	else
+-		ret = false;
++	if (pci->pcie_cap) {
++		cap = sunxi_pcie_readl_dbi(pci, pci->pcie_cap + PCI_EXP_LNKCAP);
++		if (cap != U32_MAX && (cap & PCI_EXP_LNKCAP_DLLLARC)) {
++			val = sunxi_pcie_readw_dbi(pci, pci->pcie_cap + PCI_EXP_LNKSTA);
++			return val != U16_MAX && (val & PCI_EXP_LNKSTA_DLLLA);
++		}
++	}
  
- 	sunxi_pcie_plat_ltssm_disable(pci);
+-	return ret;
++	val = sunxi_pcie_readl(pci, PCIE_LINK_STAT);
++	return val != U32_MAX && (val & RDLH_LINK_UP) && (val & SMLH_LINK_UP);
+ }
+ 
+ static struct sunxi_pcie_host_ops sunxi_pcie_host_ops = {
+@@ -755,6 +772,7 @@ static int sunxi_pcie_host_wait_for_link(struct sunxi_pcie_port *pp)
+ 	struct sunxi_pcie *pci = to_sunxi_pcie_from_pp(pp);
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(5000);
+ 	u64 states_seen = 0;
++	u16 lnksta;
+ 	u32 state;
+ 
+ 	do {
+@@ -768,10 +786,12 @@ static int sunxi_pcie_host_wait_for_link(struct sunxi_pcie_port *pp)
+ 		msleep(20);
+ 	} while (time_before(jiffies, timeout));
+ 
++	lnksta = pci->pcie_cap ?
++		sunxi_pcie_readw_dbi(pci, pci->pcie_cap + PCI_EXP_LNKSTA) : U16_MAX;
+ 	dev_warn(pp->dev,
+-		 "PCIe link down after 5s: LTSSM=%#x states=%#llx link=%#x control=%#x power=%d reset=%d wake=%d\n",
++		 "PCIe link down after 5s: LTSSM=%#x states=%#llx link=%#x LnkSta=%#x control=%#x power=%d reset=%d wake=%d\n",
+ 		 state, (unsigned long long)states_seen,
+-		 sunxi_pcie_readl(pci, PCIE_LINK_STAT),
++		 sunxi_pcie_readl(pci, PCIE_LINK_STAT), lnksta,
+ 		 sunxi_pcie_readl(pci, PCIE_LTSSM_CTRL),
+ 		 pci->power_gpio ? gpiod_get_value_cansleep(pci->power_gpio) : -1,
+ 		 pci->rst_gpio ? gpiod_get_raw_value_cansleep(pci->rst_gpio) : -1,
+@@ -779,19 +799,13 @@ static int sunxi_pcie_host_wait_for_link(struct sunxi_pcie_port *pp)
+ 	return -ETIMEDOUT;
+ }
+ 
+-int sunxi_pcie_host_establish_link(struct sunxi_pcie *pci)
++static int sunxi_pcie_host_establish_link(struct sunxi_pcie *pci, int gen)
+ {
+ 	struct sunxi_pcie_port *pp = &pci->pp;
+ 	int ret;
+ 
+-	if (sunxi_pcie_host_is_link_up(pp)) {
+-		sunxi_info(pci->dev, "pcie is already link up\n");
+-		return 0;
+-	}
+-
+-	sunxi_pcie_plat_ltssm_disable(pci);
  	if (pci->rst_gpio) {
 -		ret = gpiod_set_raw_value_cansleep(pci->rst_gpio, 0);
 +		ret = gpiod_direction_output_raw(pci->rst_gpio, 0);
  		if (ret)
  			return dev_err_probe(pci->dev, ret, "failed to assert PERST#\n");
  	}
-@@ -823,6 +841,9 @@
+@@ -804,7 +818,7 @@ int sunxi_pcie_host_establish_link(struct sunxi_pcie *pci)
+ 	}
+ 	msleep(pci->reset_deassert_ms);
+ 	sunxi_info(pci->dev, "training PCIe Gen%d with power=%d, PERST#=%d, delay=%u ms\n",
+-		   pci->link_gen,
++		   gen,
+ 		   pci->power_gpio ? gpiod_get_value_cansleep(pci->power_gpio) : -1,
+ 		   pci->rst_gpio ? gpiod_get_raw_value_cansleep(pci->rst_gpio) : -1,
+ 		   pci->reset_deassert_ms);
+@@ -812,7 +826,33 @@ int sunxi_pcie_host_establish_link(struct sunxi_pcie *pci)
+ 
+ 	return sunxi_pcie_host_wait_for_link(pp);
+ }
+-EXPORT_SYMBOL_GPL(sunxi_pcie_host_establish_link);
++
++void sunxi_pcie_host_start_link(struct sunxi_pcie *pci)
++{
++	int ret;
++
++	ret = sunxi_pcie_host_establish_link(pci, pci->link_gen);
++	if (!ret) {
++		ret = sunxi_pcie_host_speed_change(pci, pci->link_gen);
++		if (!ret)
++			return;
++		dev_warn(pci->dev, "PCIe speed negotiation failed: %d\n", ret);
++		if (sunxi_pcie_host_is_link_up(&pci->pp))
++			return;
++	} else if (ret != -ETIMEDOUT) {
++		return;
++	}
++
++	if (pci->link_gen <= 1 || !pci->pcie_cap)
++		return;
++
++	dev_info(pci->dev, "retrying PCIe link training at Gen1\n");
++	sunxi_pcie_plat_ltssm_disable(pci);
++	sunxi_pcie_plat_set_link_cap(pci, 1);
++	if (!sunxi_pcie_host_establish_link(pci, 1))
++		sunxi_pcie_host_read_speed(pci);
++}
++EXPORT_SYMBOL_GPL(sunxi_pcie_host_start_link);
+ 
+ static irqreturn_t sunxi_pcie_host_msi_irq_handler(int irq, void *arg)
+ {
+@@ -823,6 +863,9 @@ static irqreturn_t sunxi_pcie_host_msi_irq_handler(int irq, void *arg)
  	u32 status;
  	irqreturn_t ret = IRQ_NONE;
  
@@ -284,19 +486,19 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi-rc.c b/bsp/drivers/pcie/pcie-sunxi-rc.c
  	for (i = 0; i < MAX_MSI_CTRLS; i++) {
  		status = sunxi_pcie_readl_dbi(pci, PCIE_MSI_INTR_STATUS + (i * MSI_REG_CTRL_BLOCK_SIZE));
  
-@@ -856,8 +877,6 @@
- 		sunxi_err(&pdev->dev, "failed to parse num-ob-windows\n");
+@@ -857,8 +900,6 @@ int sunxi_pcie_host_add_port(struct sunxi_pcie *pci, struct platform_device *pde
  		return -EINVAL;
  	}
--
--	pp->has_its = device_property_read_bool(&pdev->dev, "msi-map");
  
+-	pp->has_its = device_property_read_bool(&pdev->dev, "msi-map");
+-
  	if (pci_msi_enabled() && !pp->has_its) {
  		pp->msi_irq = platform_get_irq_byname(pdev, "msi");
+ 		if (pp->msi_irq < 0)
 diff --git a/bsp/drivers/pcie/pcie-sunxi.h b/bsp/drivers/pcie/pcie-sunxi.h
 --- a/bsp/drivers/pcie/pcie-sunxi.h
 +++ b/bsp/drivers/pcie/pcie-sunxi.h
-@@ -334,6 +334,7 @@
+@@ -334,6 +334,7 @@ struct sunxi_pcie {
  	struct gpio_desc	*power_gpio;
  	u32			reset_deassert_ms;
  	u8			pcie_cap;
@@ -304,14 +506,34 @@ diff --git a/bsp/drivers/pcie/pcie-sunxi.h b/bsp/drivers/pcie/pcie-sunxi.h
  	u32			lanes;
  	u32			num_edma;
  	unsigned long		*rd_edma_map;
-@@ -361,6 +362,7 @@
+@@ -361,6 +362,8 @@ struct sunxi_pcie_host_ops {
  };
  
  void sunxi_pcie_plat_set_rate(struct sunxi_pcie *pci);
++void sunxi_pcie_plat_set_link_cap(struct sunxi_pcie *pci, u32 link_gen);
 +void sunxi_pcie_log_link(struct sunxi_pcie *pci, const char *stage);
  void sunxi_pcie_write_dbi(struct sunxi_pcie *pci, u32 reg, size_t size, u32 val);
  u32 sunxi_pcie_read_dbi(struct sunxi_pcie *pci, u32 reg, size_t size);
  void sunxi_pcie_plat_ltssm_enable(struct sunxi_pcie *pci);
+@@ -371,16 +374,14 @@ int sunxi_pcie_cfg_read(void __iomem *addr, int size, u32 *val);
+ #if IS_ENABLED(CONFIG_AW_PCIE_RC)
+ int sunxi_pcie_host_add_port(struct sunxi_pcie *pci, struct platform_device *pdev);
+ void sunxi_pcie_host_remove_port(struct sunxi_pcie *pci);
+-int sunxi_pcie_host_speed_change(struct sunxi_pcie *pci, int gen);
+ int sunxi_pcie_host_wr_own_conf(struct sunxi_pcie_port *pp, int where, int size, u32 val);
+-int sunxi_pcie_host_establish_link(struct sunxi_pcie *pci);
++void sunxi_pcie_host_start_link(struct sunxi_pcie *pci);
+ void sunxi_pcie_host_setup_rc(struct sunxi_pcie_port *pp);
+ #else
+ static inline int sunxi_pcie_host_add_port(struct sunxi_pcie *pci, struct platform_device *pdev) {return 0; }
+ static inline void sunxi_pcie_host_remove_port(struct sunxi_pcie *pci) {}
+-static inline int sunxi_pcie_host_speed_change(struct sunxi_pcie *pci, int gen) {return 0; }
+ static inline int sunxi_pcie_host_wr_own_conf(struct sunxi_pcie_port *pp, int where, int size, u32 val) {return 0; }
+-static inline int sunxi_pcie_host_establish_link(struct sunxi_pcie *pci) {return 0; }
++static inline void sunxi_pcie_host_start_link(struct sunxi_pcie *pci) { }
+ static inline void sunxi_pcie_host_setup_rc(struct sunxi_pcie_port *pp) {}
+ #endif
+ 
 diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-cadence-combophy.c
 --- a/bsp/drivers/phy/sunxi-cadence-combophy.c
 +++ b/bsp/drivers/phy/sunxi-cadence-combophy.c
@@ -323,7 +545,7 @@ diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-ca
  #include <linux/kernel.h>
  #include <linux/module.h>
  #include <linux/of_address.h>
-@@ -3592,10 +3593,11 @@
+@@ -3592,10 +3593,11 @@ static const struct phy_ops combo1_usb_phy_ops = {
  	.owner		= THIS_MODULE,
  };
  
@@ -336,7 +558,7 @@ diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-ca
  
  	writel(0x01100001, combo1->top_reg + 0x4);
  
-@@ -3726,12 +3728,11 @@
+@@ -3726,12 +3728,11 @@ static void sunxi_cadence_phy_pcie_phy_init(struct sunxi_cadence_phy *sunxi_cphy
  	val = readl(combo1->top_reg + 0x100);
  	writel(val | 0x1, combo1->top_reg + 0x100);
  
@@ -354,7 +576,7 @@ diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-ca
  	}
  
  	val = readw(combo1->phy_reg + 0xa0);
-@@ -3752,6 +3753,7 @@
+@@ -3752,6 +3753,7 @@ static void sunxi_cadence_phy_pcie_phy_init(struct sunxi_cadence_phy *sunxi_cphy
  	val |= BIT(28);
  	writel(val, combo1->top_reg + 0x4);
  
@@ -362,16 +584,15 @@ diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-ca
  }
  
  static int sunxi_cadence_phy_combo1_pcie_init(struct sunxi_cadence_phy *sunxi_cphy)
-@@ -3769,10 +3771,13 @@
+@@ -3769,10 +3771,13 @@ static int sunxi_cadence_phy_combo1_pcie_init(struct sunxi_cadence_phy *sunxi_cp
  
  	ret = clk_prepare_enable(sunxi_cphy->dcxo_serdes1_clk);
  	if (ret)
 -		return ret;
--
++		goto err_serdes_clk;
+ 
 -	if (sunxi_cphy->serdes_reset)
 -		reset_control_deassert(sunxi_cphy->serdes_reset);
-+		goto err_serdes_clk;
-+
 +	if (sunxi_cphy->serdes_reset) {
 +		ret = reset_control_deassert(sunxi_cphy->serdes_reset);
 +		if (ret)
@@ -380,7 +601,7 @@ diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-ca
  
  	/* enable pcie */
  	val = readl(sunxi_cphy->top_subsys_reg + SUBSYS_PCIE_BGR);
-@@ -3785,9 +3790,28 @@
+@@ -3785,9 +3790,28 @@ static int sunxi_cadence_phy_combo1_pcie_init(struct sunxi_cadence_phy *sunxi_cp
  	/* switch pipe to pcie */
  	writel(SUBSYS_COMB1_PIPE_PCIE, sunxi_cphy->top_combo_reg + SUBSYS_COMB1_PIPE);
  
@@ -410,7 +631,7 @@ diff --git a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-ca
  }
  
  static void sunxi_cadence_phy_combo1_pcie_exit(struct sunxi_cadence_phy *sunxi_cphy)
-@@ -3810,7 +3834,8 @@
+@@ -3810,7 +3834,8 @@ static int sunxi_cadence_combo1_pcie_phy_init(struct phy *phy)
  
  	ret = sunxi_cadence_phy_combo1_pcie_init(sunxi_cphy);
  
